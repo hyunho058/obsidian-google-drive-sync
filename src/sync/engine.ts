@@ -7,11 +7,11 @@ import { Logger, describeError } from "../util/log";
 import {
   PathFilter,
   canonical,
-  collisionKey,
   conflictPath,
   isSafeVaultPath,
   mimeFor,
 } from "../util/paths";
+import { CaseAligner } from "./case-align";
 import { IndexEntry, SyncIndex } from "./state";
 
 export interface EngineOptions {
@@ -27,6 +27,13 @@ export interface EngineOptions {
    * compare this index with a different folder and read its files as deleted.
    */
   expectedRoot?: string;
+  /**
+   * A folder that exists in every vault (the config dir). Asking for it in
+   * swapped case tells whether the vault's file system ignores case, which
+   * turns on pairing names that differ only in case (spec D10). Without it,
+   * paths pair only when exactly equal.
+   */
+  caseProbePath?: string;
 }
 
 export interface SyncReport {
@@ -40,6 +47,8 @@ export interface SyncReport {
   rejected: string[];
   errors: string[];
   aborted?: string;
+  /** Every path the deletion guard found missing on the side it stopped for, sorted. */
+  vanished?: string[];
 }
 
 interface LocalEntry {
@@ -60,6 +69,104 @@ async function pool<T>(items: T[], limit: number, fn: (item: T) => Promise<void>
   await Promise.all(workers);
 }
 
+/**
+ * `.obsidian` -> `.OBSIDIAN`. Asking the vault for the swapped spelling of a
+ * folder that exists tells whether its file system ignores case, without
+ * writing anything.
+ */
+function swapCase(s: string): string {
+  return [...s].map((c) => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase())).join("");
+}
+
+/** Lowest id in code-unit order (not `localeCompare`), so every device picks the same one. */
+function lowestId(entries: RemoteEntry[]): RemoteEntry {
+  return entries.reduce((a, b) => (b.id < a.id ? b : a));
+}
+
+/**
+ * Index keys grouped by the path they align to (spec D6). Not merged yet: the
+ * kept Drive file is chosen from these candidates first, and the merge then
+ * follows that choice.
+ */
+function alignIndexKeys(index: SyncIndex, aligner: CaseAligner): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const key of Object.keys(index)) {
+    const path = aligner.align(key, "file");
+    const keys = out.get(path);
+    if (keys) keys.push(key);
+    else out.set(path, [key]);
+  }
+  return out;
+}
+
+/**
+ * Which of several Drive files at one aligned path the engine tracks (spec
+ * D4). Never by listing order, which `listTree` does not keep stable, and not
+ * by newest: swapping the tracked file between runs reads as a remote change,
+ * and with a local edit as a conflict copy. The file the index already tracks
+ * wins, then the one already named like the vault, then the lowest id.
+ */
+function pickKept(path: string, members: RemoteEntry[], indexKeys: string[], index: SyncIndex): RemoteEntry {
+  const member = (id: string): RemoteEntry | undefined => members.find((m) => m.id === id);
+
+  const own = indexKeys.includes(path) ? member(index[path].id) : undefined;
+  if (own) return own;
+  for (const key of [...indexKeys].sort()) {
+    const tracked = member(index[key].id);
+    if (tracked) return tracked;
+  }
+  const named = members.filter((m) => m.path === path);
+  return lowestId(named.length ? named : members);
+}
+
+/**
+ * One index entry per aligned path (spec D6). An index doubled by the old bug
+ * holds `IELTS/x` and `Ielts/x` for one file; keeping the entry of the Drive
+ * file actually tracked gives the right base, so healing transfers nothing.
+ * Each rule narrows the candidates only when it matches one of them.
+ */
+function mergeIndex(
+  candidates: Map<string, string[]>,
+  index: SyncIndex,
+  remote: Map<string, RemoteEntry>,
+): SyncIndex {
+  const merged: SyncIndex = {};
+  for (const [path, keys] of candidates) {
+    let left = keys;
+    const narrow = (keep: (key: string) => boolean): void => {
+      const hit = left.filter(keep);
+      if (hit.length) left = hit;
+    };
+    const keptId = remote.get(path)?.id;
+    narrow((key) => index[key].id === keptId);
+    narrow((key) => key === path);
+    merged[path] = index[[...left].sort()[0]];
+  }
+  return merged;
+}
+
+const SIDE_WORDS = {
+  local: { where: "locally", from: "from Google Drive", deleteThere: "delete them in Google Drive too" },
+  remote: { where: "in Google Drive", from: "from this vault", deleteThere: "delete them from this vault too" },
+};
+
+/**
+ * The deletion guard's stop message (spec D9). "Reset sync state" re-compares
+ * by content and copies a file missing on one side back from the other, so it
+ * restores files rather than accepting their deletion. To keep a deletion the
+ * files have to go on the other side too; then Reset has nothing to restore.
+ */
+function guardMessage(side: keyof typeof SIDE_WORDS, vanished: string[], indexed: number): string {
+  const w = SIDE_WORDS[side];
+  const more = vanished.length > 3 ? ` and ${vanished.length - 3} more` : "";
+  return (
+    `${vanished.length} of ${indexed} tracked files disappeared ${w.where}, ` +
+    `for example ${vanished.slice(0, 3).join(", ")}${more}. Sync stopped without changing anything. ` +
+    `To get them back, run "Reset sync state": it copies them back ${w.from}. ` +
+    `If you deleted them on purpose, ${w.deleteThere}, then run "Reset sync state".`
+  );
+}
+
 export class SyncEngine {
   /** Paths the engine is writing, so vault events do not re-trigger a sync. */
   readonly suppressed = new Set<string>();
@@ -77,8 +184,10 @@ export class SyncEngine {
     private trash: (path: string) => Promise<void> = (path) => adapter.trashLocal(path),
   ) {}
 
-  async scanLocal(filter: PathFilter): Promise<Map<string, LocalEntry>> {
+  /** The vault's files, and the folders walked to find them (spec D3: their spellings pair with Drive's). */
+  async scanLocal(filter: PathFilter): Promise<{ files: Map<string, LocalEntry>; folders: Set<string> }> {
     const out = new Map<string, LocalEntry>();
+    const folders = new Set<string>();
 
     const walk = async (dir: string): Promise<void> => {
       const listing = await this.adapter.list(dir);
@@ -86,6 +195,7 @@ export class SyncEngine {
       for (const folder of listing.folders) {
         const p = canonical(folder);
         if (filter.excludes(p)) continue;
+        folders.add(p);
         await walk(p);
       }
 
@@ -99,12 +209,27 @@ export class SyncEngine {
     };
 
     await walk("/");
-    return out;
+    return { files: out, folders };
   }
 
   private async localHash(path: string): Promise<string> {
     const data = await this.adapter.readBinary(path);
     return md5(data);
+  }
+
+  /**
+   * Whether the vault's file system treats names that differ only in case as
+   * one (spec D10). Pairing stays off unless the probe says so: on a
+   * case-sensitive vault `IELTS` and `Ielts` really are two folders. The probe
+   * folder (the config dir) exists in every vault, so the answer is the same
+   * on every run; an answer that flipped between runs would make files read as
+   * deleted. A failing `exists` propagates, before anything is changed.
+   */
+  private async probeCaseInsensitive(probePath?: string): Promise<boolean> {
+    if (!probePath) return false;
+    const swapped = swapCase(probePath);
+    if (swapped === probePath) return false;
+    return this.adapter.exists(swapped);
   }
 
   async run(index: SyncIndex, opts: EngineOptions): Promise<{ report: SyncReport; index: SyncIndex }> {
@@ -120,32 +245,31 @@ export class SyncEngine {
       errors: [],
     };
 
-    const local = await this.scanLocal(filter);
+    // The steps run in this order because each one feeds the next (spec D14):
+    // the aligner needs both sides, the kept Drive file needs the index
+    // candidates, and the index merge needs the kept Drive file.
+    const foldCase = await this.probeCaseInsensitive(opts.caseProbePath);
+    const { files: local, folders: localFolders } = await this.scanLocal(filter);
     const listing = await this.drive.listTree(opts.concurrency, opts.expectedRoot);
     const { files, rejected } = listing;
+    // Older or fake drives may not return the field at all.
+    const unsupported = listing.unsupported ?? [];
     report.rejected.push(...rejected);
+
+    const aligner = new CaseAligner({
+      caseInsensitive: foldCase,
+      vaultFiles: local.keys(),
+      vaultFolders: localFolders,
+      // The root folder is listed under "", which is no folder name.
+      driveFolders: [...listing.folders.keys()].filter((p) => p !== ""),
+      driveFiles: files.map((r) => r.path),
+    });
 
     // Google-native files (Docs, Sheets, …) and shortcuts have no bytes to
     // download. Name them once in the report; they never enter the index.
-    // Older or fake drives may not return the field at all.
-    for (const p of listing.unsupported ?? []) {
-      if (filter.excludes(p)) continue;
+    for (const p of unsupported) {
+      if (filter.excludes(aligner.align(p, "file"))) continue;
       report.skipped.push(`${p} (Google Docs, Sheets and similar files are not synced)`);
-    }
-
-    const remote = new Map<string, RemoteEntry>();
-    const collisions = new Map<string, string>();
-    for (const r of files) {
-      if (filter.excludes(r.path)) continue;
-      const key = collisionKey(r.path);
-      const prior = collisions.get(key);
-      if (prior && prior !== r.path) {
-        // Two Drive files differing only by case cannot both exist on APFS.
-        report.skipped.push(`${r.path} (case collision with ${prior})`);
-        continue;
-      }
-      collisions.set(key, r.path);
-      remote.set(r.path, r);
     }
 
     // A Drive file whose name this device refuses still exists in Drive. Hold
@@ -155,46 +279,32 @@ export class SyncEngine {
     // A Google-native item at a tracked path is held the same way: its path is
     // occupied in Drive, so the vault copy must not be trashed as "deleted there".
     // A refused *folder* is not listed, so everything tracked under it is held too.
-    const heldExact = new Set([...rejected, ...(listing.unsupported ?? [])]);
-    const heldPrefixes = rejected.map((r) => `${r}/`);
+    // Held paths are aligned like every other Drive path (spec D5), or an index
+    // entry under the vault's spelling would miss them and count as deleted.
+    const heldExact = new Set([...rejected, ...unsupported].map((p) => aligner.align(p, "file")));
+    const heldPrefixes = rejected.map((r) => `${aligner.align(r, "folder")}/`);
     const held = {
       has: (p: string): boolean => heldExact.has(p) || heldPrefixes.some((pre) => p.startsWith(pre)),
     };
 
-    const next: SyncIndex = { ...index };
-    const paths = new Set<string>(
-      [...local.keys(), ...remote.keys(), ...Object.keys(index)].filter((p) => !held.has(p)),
-    );
+    const candidates = alignIndexKeys(index, aligner);
+    const remote = this.placeRemotes(files, aligner, filter, candidates, index, report);
+    const merged = mergeIndex(candidates, index, remote);
 
-    // --- deletion guard -----------------------------------------------------
-    // A vault that vanished locally (wrong folder opened, iCloud not yet
-    // hydrated) or a folder trashed in Drive would otherwise propagate as a
-    // mass delete. Bail out and let a human look first.
-    const indexed = Object.keys(index).length;
-    if (indexed > 0) {
-      let vanishedLocal = 0;
-      let vanishedRemote = 0;
-      for (const p of Object.keys(index)) {
-        if (held.has(p)) continue;
-        if (!local.has(p)) vanishedLocal++;
-        if (!remote.has(p)) vanishedRemote++;
-      }
-      const limit = Math.max(10, Math.floor(indexed * opts.deletionGuardRatio));
-      if (vanishedLocal > limit || vanishedRemote > limit) {
-        const side = vanishedLocal > limit ? "locally" : "in Google Drive";
-        const count = Math.max(vanishedLocal, vanishedRemote);
-        report.aborted =
-          `${count} of ${indexed} tracked files disappeared ${side}. Sync stopped without ` +
-          `changing anything. If this was intentional, run "Reset sync state" and sync again.`;
-        return { report, index };
-      }
+    if (this.guardStops(merged, local, remote, (p) => held.has(p) || filter.excludes(p), opts, report)) {
+      // Nothing was changed, so the caller keeps the index it passed in.
+      return { report, index };
     }
 
+    const next: SyncIndex = { ...merged };
+    const paths = new Set<string>(
+      [...local.keys(), ...remote.keys(), ...Object.keys(merged)].filter((p) => !held.has(p)),
+    );
     const tasks = [...paths].sort();
 
     await pool(tasks, opts.concurrency, async (path) => {
       try {
-        await this.reconcile(path, { local, remote, index, next, report, opts });
+        await this.reconcile(path, { local, remote, index: merged, next, report, opts, foldCase });
       } catch (e) {
         this.log.error(`sync failed for ${path}:`, e);
         report.errors.push(`${path}: ${describeError(e)}`);
@@ -202,6 +312,88 @@ export class SyncEngine {
     });
 
     return { report, index: next };
+  }
+
+  /**
+   * Places every Drive file at its aligned path and keeps one per path (spec
+   * D4). Another spelling of the kept file's name is reported as a case
+   * collision. An exact duplicate (Drive allows two files with one name) is
+   * only logged, so a note that comes back after a delete can be traced.
+   */
+  private placeRemotes(
+    files: RemoteEntry[],
+    aligner: CaseAligner,
+    filter: PathFilter,
+    candidates: Map<string, string[]>,
+    index: SyncIndex,
+    report: SyncReport,
+  ): Map<string, RemoteEntry> {
+    const groups = new Map<string, RemoteEntry[]>();
+    for (const r of files) {
+      const path = aligner.align(r.path, "file");
+      if (filter.excludes(path)) continue;
+      const group = groups.get(path);
+      if (group) group.push(r);
+      else groups.set(path, [r]);
+    }
+
+    const remote = new Map<string, RemoteEntry>();
+    for (const [path, members] of groups) {
+      const kept = members.length === 1 ? members[0] : pickKept(path, members, candidates.get(path) ?? [], index);
+      const reported = new Set<string>();
+      for (const m of members) {
+        if (m === kept) continue;
+        if (m.path === kept.path) {
+          this.log.warn("duplicate Drive file ignored:", m.path, m.id);
+        } else if (!reported.has(m.path)) {
+          // On a case-insensitive vault both names are one file here.
+          reported.add(m.path);
+          report.skipped.push(`${m.path} (case collision with ${kept.path})`);
+        }
+      }
+      remote.set(path, { ...kept, path });
+    }
+    return remote;
+  }
+
+  /**
+   * A vault that vanished locally (wrong folder opened, iCloud not yet
+   * hydrated) or a folder trashed in Drive would otherwise propagate as a
+   * mass delete. Bail out and let a human look first. Excluded and held
+   * entries are not counted: they were not deleted, only left out of the sync
+   * (spec D8). Returns true when the sync must stop.
+   */
+  private guardStops(
+    merged: SyncIndex,
+    local: Map<string, LocalEntry>,
+    remote: Map<string, RemoteEntry>,
+    uncounted: (path: string) => boolean,
+    opts: EngineOptions,
+    report: SyncReport,
+  ): boolean {
+    const goneLocal: string[] = [];
+    const goneRemote: string[] = [];
+    let indexed = 0;
+    for (const p of Object.keys(merged)) {
+      if (uncounted(p)) continue;
+      indexed++;
+      if (!local.has(p)) goneLocal.push(p);
+      if (!remote.has(p)) goneRemote.push(p);
+    }
+
+    const limit = Math.max(10, Math.floor(indexed * opts.deletionGuardRatio));
+    const side = goneLocal.length > limit ? "local" : goneRemote.length > limit ? "remote" : undefined;
+    if (!side) return false;
+
+    const vanished = (side === "local" ? goneLocal : goneRemote).sort();
+    report.vanished = vanished;
+    report.aborted = guardMessage(side, vanished, indexed);
+    // The notice has room for a few names only; the console gets them all.
+    this.log.warn(
+      `sync stopped: ${vanished.length} tracked files disappeared ${SIDE_WORDS[side].where}:`,
+      vanished.join(", "),
+    );
+    return true;
   }
 
   private async reconcile(
@@ -213,9 +405,11 @@ export class SyncEngine {
       next: SyncIndex;
       report: SyncReport;
       opts: EngineOptions;
+      /** The probe's answer: uploads reuse a Drive folder that differs only in case. */
+      foldCase: boolean;
     },
   ): Promise<void> {
-    const { local, remote, index, next, report, opts } = ctx;
+    const { local, remote, index, next, report, opts, foldCase } = ctx;
     const L = local.get(path);
     const R = remote.get(path);
     const B: IndexEntry | undefined = index[path];
@@ -237,14 +431,14 @@ export class SyncEngine {
 
     // --- one side only ------------------------------------------------------
     if (L && !R) {
-      if (!B) return this.upload(path, next, report);
+      if (!B) return this.upload(path, next, report, foldCase);
       // Known to both before, now missing remotely: deleted there.
       const localMd5 = await this.localHash(path);
       if (localMd5 === B.md5) {
         await this.deleteLocal(path, next, report);
       } else {
         // Edited here since the last sync — re-upload rather than lose the edit.
-        await this.upload(path, next, report);
+        await this.upload(path, next, report, foldCase);
       }
       return;
     }
@@ -278,7 +472,7 @@ export class SyncEngine {
     // missing checksum does not read as "changed" on every pass.
     const remoteChanged = !B || (remoteMd5 ? remoteMd5 !== B.md5 : R.size !== B.size);
 
-    if (localChanged && !remoteChanged) return this.upload(path, next, report);
+    if (localChanged && !remoteChanged) return this.upload(path, next, report, foldCase);
     if (remoteChanged && !localChanged) return this.download(path, R, next, report);
 
     // Both sides moved and the content differs. Never merge Markdown silently:
@@ -294,11 +488,11 @@ export class SyncEngine {
     }
 
     await this.download(path, R, next, report);
-    await this.upload(side, next, report);
+    await this.upload(side, next, report, foldCase);
     report.conflicts.push(side);
   }
 
-  private async upload(path: string, next: SyncIndex, report: SyncReport): Promise<void> {
+  private async upload(path: string, next: SyncIndex, report: SyncReport, foldCase: boolean): Promise<void> {
     const data = await this.adapter.readBinary(path);
     const existingId = next[path]?.id;
     const file = await this.drive.upload({
@@ -306,6 +500,7 @@ export class SyncEngine {
       data,
       mime: mimeFor(path),
       fileId: existingId,
+      foldCase,
     });
     const stat = await this.adapter.stat(path);
     next[path] = {
