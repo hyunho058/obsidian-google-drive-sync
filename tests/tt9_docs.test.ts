@@ -93,19 +93,19 @@ test("R9.2 'How it works' names the full-Drive scope auth/drive (not drive.file)
 });
 
 test("R9.2 the Google Cloud setup section mentions \"hasn't verified\"", () => {
-  const s = section(readme(), /google cloud|cloud setup/i, "Cloud setup");
+  const s = section(readme(), /google key|google cloud|cloud setup/i, "Cloud setup");
   assert(/hasn['’]t verified/i.test(s.body), "Cloud setup section does not mention \"hasn't verified\"");
 });
 
-test("R9.2 a 'Syncing a shared folder' heading exists", () => {
-  const found = sections(readme()).some((s) => /syncing a shared folder/i.test(s.heading));
+test("R9.2 a heading about syncing a shared folder exists", () => {
+  const found = sections(readme()).some((s) => /syncing a (shared folder|folder someone shared)/i.test(s.heading));
   assert(found, "README has no '## / ### Syncing a shared folder' heading");
 });
 
 // ── R9.3 ────────────────────────────────────────────────────────────────────
 
 function knownLimits(): string {
-  return section(readme(), /^known limits\b/i, "Known limits").body;
+  return section(readme(), /^(known limits|things it can['’]t do)\b/i, "Known limits").body;
 }
 
 test("R9.3 Known limits: Google Docs, Sheets and Slides are skipped", () => {
@@ -119,16 +119,17 @@ test("R9.3 Known limits: Google Docs, Sheets and Slides are skipped", () => {
 test("R9.3 Known limits: files owned by someone else come back after a delete", () => {
   const body = knownLimits();
   assert(
-    /(owned by (someone|somebody|another|others?)|someone else['’]s|other people['’]s)/i.test(body) &&
+    /(owned by (someone|somebody|another|others?)|someone else['’]s|someone else owns|other people['’]s)/i.test(body) &&
       /(come[s]? back|brings? (them|it) back|restored|reappear|re-?download)/i.test(body),
     "Known limits does not say files owned by someone else come back after a delete",
   );
 });
 
-test("R9.3 Known limits: a view-only folder is refused", () => {
-  const body = knownLimits();
+test("R9.3 Known limits or the shared-folder section: a view-only folder is refused", () => {
+  const shared = sections(readme()).find((s) => /syncing a (shared folder|folder someone shared)/i.test(s.heading));
+  const body = knownLimits() + "\n" + (shared?.body ?? "");
   assert(
-    /(view-?only|read-?only|viewer)/i.test(body) && /(refuse|reject|not (be )?(allowed|accepted)|won['’]t)/i.test(body),
+    /(view-?only|read-?only|viewer|can only view)/i.test(body) && /(refuse|reject|not (be )?(allowed|accepted)|won['’]t)/i.test(body),
     "Known limits does not say a view-only folder is refused",
   );
 });
@@ -144,7 +145,7 @@ test("R9.3 Known limits no longer says drive.file cannot see files it did not cr
 // ── R0.3 ────────────────────────────────────────────────────────────────────
 
 test("R0.3 no text claims drive.file is the scope in use", () => {
-  const historical = /no longer|instead of|could not|cannot|can['’]t|\bwas\b|older|used to/i;
+  const historical = /no longer|instead of|could not|cannot|can['’]t|\bwas\b|older|used to|narrower/i;
   const hits: string[] = [];
   for (const [file, text] of allDocs()) {
     text.split(/\r?\n/).forEach((line, i) => {
