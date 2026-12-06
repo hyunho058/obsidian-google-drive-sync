@@ -169,8 +169,14 @@ its access at <https://myaccount.google.com/permissions>, then sign in again.
   in Obsidian, it comes back at the next sync. Ask the owner to delete it.
 - **Renaming a file uploads it again.** Renaming a large file, such as a video, takes
   as long as uploading it the first time.
-- **`Note.md` and `note.md` can't both exist.** Macs and iPhones treat them as the
-  same name. If both are in Drive, one is skipped and you're told about it.
+- **On a Mac, `Note.md` and `note.md` are the same name.** Some devices ignore
+  upper and lower case in file names, as a Mac does by default. There, if both names
+  are in Drive, one is skipped and you're told about it. A device that doesn't ignore
+  case keeps both. On a device that ignores case, a vault name and a Drive name that
+  differ only in case are treated as the same file, and your vault's spelling is
+  kept. On such a device, changing only the case of a name, such as `ideas` to
+  `Ideas`, doesn't sync: the other side keeps its old spelling. Update the plugin on every device, because
+  a device on an older version can still create duplicate files in Drive.
 - **Don't use two sync services on the same vault.** If your vault is in iCloud Drive
   *and* this plugin is running, they fight over the same files. On iPhone, keep the
   vault in **On My iPhone**.
@@ -182,7 +188,7 @@ its access at <https://myaccount.google.com/permissions>, then sign in again.
 |---|---|
 | `invalid_grant` about a week after setup | Your Google project is still in `Testing`. Set it to `In production` (step 2.4) and sign in again. |
 | "Google returned no refresh token" | Remove the app at <https://myaccount.google.com/permissions> and sign in again. |
-| Sync stopped with a deletion warning | The safety check found many deleted files. Look at both your vault and Drive. If you really meant to delete them, click **Reset** next to **Reset sync state** (under **Advanced**). |
+| Sync stopped with a deletion warning | The safety check found many deleted files, and the message names some of them. To get them back, click **Reset** next to **Reset sync state** (under **Advanced**) and sync: the files are copied back from the other side. If you deleted them on purpose, delete them on the other side too, then click **Reset** and sync. For smaller deletions, you can instead raise **Deletion guard** under **Advanced**, sync, and set it back. |
 | "This device's sign-in is missing" | Obsidian's storage was cleared, for example after reinstalling. Your notes are fine. Sign in again on a computer, or paste a new setup token on a phone. |
 | "That looks like the code" | You typed the code into the token box. Paste the token into box 1 and type the code into box 2. |
 | "That code doesn't match this token" | The code was mistyped, or it's from a different token. Type it again, or copy a new token. |

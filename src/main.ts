@@ -460,6 +460,7 @@ export default class GDriveSyncPlugin extends Plugin {
         deletionGuardRatio: this.settings.deletionGuardRatio,
         concurrency: Math.max(1, this.settings.concurrency),
         expectedRoot: root ?? undefined,
+        caseProbePath: this.app.vault.configDir,
       });
       this.quiet.changed();
 

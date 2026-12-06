@@ -1,6 +1,6 @@
 import { RequestUrlResponse, requestUrl } from "obsidian";
 import { AuthError, TokenManager } from "../auth/oauth";
-import { baseOf, canonical, folderChain, isSafeVaultPath, joinPath, nfc } from "../util/paths";
+import { baseOf, canonical, collisionKey, folderChain, isSafeVaultPath, joinPath, nfc } from "../util/paths";
 import { DriveFile, FILE_FIELDS, FOLDER_MIME, FolderInspection, GOOGLE_APPS_PREFIX, RemoteEntry } from "./types";
 
 const API = "https://www.googleapis.com/drive/v3";
@@ -248,8 +248,14 @@ export class DriveClient {
     return created.id;
   }
 
-  /** Resolves (creating as needed) the Drive folder for a vault-relative dir. */
-  async ensureFolder(dirPath: string): Promise<string> {
+  /**
+   * Resolves (creating as needed) the Drive folder for a vault-relative dir.
+   * With `foldCase` (the vault's file system is case-insensitive), a prefix
+   * that misses the cache reuses a cached folder whose name differs only in
+   * case, so a vault folder `IELTS` lands in the Drive folder `Ielts` that
+   * `listTree` found instead of creating a second, differently cased folder.
+   */
+  async ensureFolder(dirPath: string, foldCase = false): Promise<string> {
     const dir = canonical(dirPath);
     const cached = this.folderIds.get(dir);
     if (cached) return cached;
@@ -260,9 +266,26 @@ export class DriveClient {
     let soFar = "";
     for (const segment of dir.split("/")) {
       soFar = joinPath(soFar, segment);
-      parentId = await this.resolveChild(soFar, segment, parentId);
+      const folded = foldCase ? this.cachedFolderFolded(soFar) : undefined;
+      parentId = folded ?? (await this.resolveChild(soFar, segment, parentId));
     }
     return parentId;
+  }
+
+  /**
+   * The cached folder id for `path`, matched exactly first and otherwise by
+   * `collisionKey`. Among several case variants the first in sorted order
+   * wins, because `listTree` fills the cache in an order that varies by run.
+   */
+  private cachedFolderFolded(path: string): string | undefined {
+    const exact = this.folderIds.get(path);
+    if (exact) return exact;
+    const key = collisionKey(path);
+    let best: string | undefined;
+    for (const k of this.folderIds.keys()) {
+      if (collisionKey(k) === key && (best === undefined || k < best)) best = k;
+    }
+    return best === undefined ? undefined : this.folderIds.get(best);
   }
 
   private resolveChild(fullPath: string, name: string, parentId: string): Promise<string> {
@@ -502,9 +525,11 @@ export class DriveClient {
     data: ArrayBuffer;
     mime: string;
     fileId?: string;
+    /** Reuse a Drive folder whose name differs only in case (see `ensureFolder`). */
+    foldCase?: boolean;
   }): Promise<DriveFile> {
     const name = nfc(baseOf(opts.path));
-    const parentId = opts.fileId ? null : await this.ensureFolder(folderChain(opts.path).join("/"));
+    const parentId = opts.fileId ? null : await this.ensureFolder(folderChain(opts.path).join("/"), opts.foldCase);
 
     if (opts.data.byteLength >= RESUMABLE_THRESHOLD) {
       return this.resumableUpload({ ...opts, name, parentId });
